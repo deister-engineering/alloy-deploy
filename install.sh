@@ -6,7 +6,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-for command_name in pct pveam pvesh pvesm whiptail ip; do
+for command_name in pct pveam pvesh pvesm whiptail ip python3; do
   if ! command -v "$command_name" >/dev/null 2>&1; then
     echo "Required command not found: ${command_name}" >&2
     exit 1
@@ -64,6 +64,16 @@ valid_ipv4() {
   for octet in "${octets[@]}"; do
     (( 10#$octet <= 255 )) || return 1
   done
+}
+
+is_public_ssh_key_file() {
+  local path="$1"
+
+  [[ -f "$path" && -r "$path" && -s "$path" ]] || return 1
+  if grep -q 'PRIVATE KEY-----' "$path"; then
+    return 1
+  fi
+  grep -Eq '(^|[[:space:]])(ssh-[[:alnum:]@._+-]+|ecdsa-sha2-[[:alnum:]@._+-]+|sk-[[:alnum:]@._+-]+)[[:space:]]+[A-Za-z0-9+/]+={0,2}([[:space:]]|$)' "$path"
 }
 
 next_ctid=$(pvesh get /cluster/nextid)
@@ -130,11 +140,32 @@ if (( ${#bridges[@]} == 0 )); then
   echo "No vmbr* network bridge was found on this Proxmox host." >&2
   exit 1
 fi
+
+network_json=$(pvesh get "/nodes/$(hostname -s)/network" --output-format json)
+bridge_comments=$(python3 -c '
+import json
+import sys
+
+for interface in json.load(sys.stdin):
+    name = interface.get("iface")
+    if name:
+        comment = " ".join(str(interface.get("comments") or "").split())
+        print(f"{name}\t{comment}")
+' <<< "$network_json")
+declare -A interface_comments=()
+while IFS=$'\t' read -r interface comment; do
+  [[ -n "$interface" ]] && interface_comments["$interface"]="$comment"
+done <<< "$bridge_comments"
+
 bridge_menu=()
 for bridge in "${bridges[@]}"; do
-  bridge_menu+=("$bridge" "Proxmox network bridge")
+  comment="${interface_comments[$bridge]:-No Proxmox comment set}"
+  if (( ${#comment} > 100 )); then
+    comment="${comment:0:97}..."
+  fi
+  bridge_menu+=("$bridge" "$comment")
 done
-ask_menu "Network bridge" "Choose the bridge for the container network interface." "${bridge_menu[@]}"
+ask_menu "Network bridge" "Choose the bridge for the container network interface. Descriptions come from the Proxmox interface comments." "${bridge_menu[@]}"
 BRIDGE="$REPLY"
 
 ask_menu "Container IPv4" "Choose how the container receives its IPv4 address." \
@@ -177,8 +208,29 @@ while true; do
   whiptail --title "Invalid DNS server" --msgbox "Enter a valid IPv4 DNS server or leave the field blank." 8 64
 done
 
+SSH_PUBLIC_KEYS_FILE=""
+if whiptail --title "SSH public keys" --defaultno --yesno \
+  "Would you like to install SSH public key(s) in the new container? This uses a public-key file on the Proxmox host; private keys are not needed." \
+  10 72; then
+  while true; do
+    ask_input "SSH public-key file" "Enter the absolute path to a public-key file (one OpenSSH key per line, for example /root/.ssh/id_ed25519.pub)." ""
+    if [[ "$REPLY" == /* ]] && is_public_ssh_key_file "$REPLY"; then
+      SSH_PUBLIC_KEYS_FILE="$REPLY"
+      break
+    fi
+    whiptail --title "Invalid public-key file" --msgbox "Choose a readable, non-empty OpenSSH public-key file. Do not select a private key." 8 72
+  done
+  SSH_ACCESS="Public key(s) from ${SSH_PUBLIC_KEYS_FILE}"
+else
+  ssh_prompt_status=$?
+  if (( ssh_prompt_status != 1 )); then
+    cancel
+  fi
+  SSH_ACCESS="Not configured"
+fi
+
 whiptail --title "Confirm deployment" --yesno \
-  "Create an unprivileged Debian LXC with Grafana Alloy?\n\nContainer ID: ${CTID}\nHostname: ${HOSTNAME}\nCPU / memory / swap: ${CORES} / ${MEMORY_MB} MiB / ${SWAP_MB} MiB\nRoot disk: ${DISK_GB} GiB on ${STORAGE}\nTemplate: ${TEMPLATE} on ${TEMPLATE_STORAGE}\nBridge: ${BRIDGE}\nIPv4: ${IP_CONFIG#ip=}\n\nAlloy will scrape container metrics locally. No metrics are sent to an external service by default." \
+  "Create an unprivileged Debian LXC with Grafana Alloy?\n\nContainer ID: ${CTID}\nHostname: ${HOSTNAME}\nCPU / memory / swap: ${CORES} / ${MEMORY_MB} MiB / ${SWAP_MB} MiB\nRoot disk: ${DISK_GB} GiB on ${STORAGE}\nTemplate: ${TEMPLATE} on ${TEMPLATE_STORAGE}\nBridge: ${BRIDGE}\nIPv4: ${IP_CONFIG#ip=}\nSSH keys: ${SSH_ACCESS}\n\nAlloy will scrape container metrics locally. No metrics are sent to an external service by default." \
   20 76 || cancel
 
 if ! pveam list "$TEMPLATE_STORAGE" | awk -v template="$TEMPLATE" '{ name=$1; sub(/^.*\//, "", name); if (name == template) found=1 } END { exit !found }'; then
@@ -230,6 +282,9 @@ create_args=(
 )
 if [[ -n "$DNS_SERVER" ]]; then
   create_args+=(--nameserver "$DNS_SERVER")
+fi
+if [[ -n "$SSH_PUBLIC_KEYS_FILE" ]]; then
+  create_args+=(--ssh-public-keys "$SSH_PUBLIC_KEYS_FILE")
 fi
 
 echo "Creating LXC ${CTID}..."
